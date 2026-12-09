@@ -1245,7 +1245,7 @@ datasetEditorView idx elem d = div []
         , type_ "text"
         , attribute "aria-required" "true"
         ] []
-    , inputFieldView "Kuvaus: " (Just "Kuvaile aineistoa lyhyesti, esimerkiksi perustuuko se joihinkin olemassa oleviin lähdeaineistoihin, tai uuteen aineistoon.")
+    , inputFieldView "Kuvaus: " (Just "Kerro, mihin tätä aineistoa käytetään tässä hankkeessa. Esim. ennallistamiskohtaiden priorisointiin tai tulosten visualisointiin.")
       <| textarea
         [ value <| withDefault "" elem.datasetDescription
         , disabled d
