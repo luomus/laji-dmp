@@ -61,7 +61,7 @@ executable laji-dmp-backend
     main-is:          Main.hs
 
     -- Modules included in this executable, other than Main.
-    other-modules: LajiApi, Errors, Database.Models, Database.RowTypes, Database.Queries
+    other-modules: LajiApi, Environment, Errors, Database.Models, Database.RowTypes, Database.Queries
 
     -- LANGUAGE extensions used by modules in this package.
     -- other-extensions:
@@ -86,10 +86,12 @@ executable laji-dmp-backend
                       unordered-containers,
                       http-client,
                       http-client-tls,
+                      http-reverse-proxy,
                       tls,
-                      req,
+                      req >= 3.13.4,
                       crypton-connection,
                       data-default-class,
+                      dotenv,
                       bytestring,
                       text,
                       crypton-x509-store,

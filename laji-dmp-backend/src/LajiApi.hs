@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE DeriveGeneric #-}
 
-module LajiApi (getPerson, role, Person, organisation, organisationAdmin, CacheElement, createHttpConfig, LajiApiConfig, lookupLajiApiConfig) where
+module LajiApi (getPerson, role, Person, organisation, organisationAdmin, CacheElement, createHttpManager, LajiApiConfig (..), lookupLajiApiConfig) where
 
 import Control.Monad.IO.Class
 import Data.Aeson
@@ -10,7 +10,7 @@ import Network.TLS
 import Network.Connection
 import Data.Default.Class (def)
 import Network.HTTP.Client.TLS (mkManagerSettings)
-import Network.HTTP.Client (newManager)
+import Network.HTTP.Client (Manager, newManager)
 import qualified Data.ByteString.Char8 as BS
 import GHC.Generics (Generic)
 import Data.Text
@@ -20,7 +20,7 @@ import Data.X509.CertificateStore (CertificateStore)
 import qualified Data.HashMap.Strict as HM
 import Control.Concurrent.STM
 import Data.Time (UTCTime, getCurrentTime, addUTCTime)
-import System.Environment (lookupEnv)
+import Environment (lookupEnvWithDotenv)
 import Data.Functor ((<&>))
 import Data.Text as T
 import qualified Data.Maybe
@@ -46,8 +46,8 @@ data LajiApiConfig = LajiApiConfig
 
 lookupLajiApiConfig :: IO LajiApiConfig
 lookupLajiApiConfig = do
-  hostName <- lookupEnv "LAJI_API_HOSTNAME" <&> Data.Maybe.fromMaybe "dev.laji.fi"
-  accessToken <- lookupEnv "LAJI_API_ACCESS_TOKEN" <&> Data.Maybe.fromMaybe ""
+  hostName <- lookupEnvWithDotenv "LAJI_API_HOSTNAME" <&> Data.Maybe.fromMaybe "dev.laji.fi"
+  accessToken <- lookupEnvWithDotenv "LAJI_API_ACCESS_TOKEN" <&> Data.Maybe.fromMaybe ""
   return LajiApiConfig { lajiApiHostName = hostName, lajiApiAccessToken = accessToken}
 
 defaultClientParams :: (HostName, BS.ByteString) -> CertificateStore -> ClientParams
@@ -66,15 +66,13 @@ defaultClientParams (hostName, serviceBlob) caStore = (defaultParamsClient hostN
     , clientDebug                     = def
     }
 
-createHttpConfig :: LajiApiConfig -> IO HttpConfig
-createHttpConfig cfg = do
+createHttpManager :: LajiApiConfig -> IO Manager
+createHttpManager cfg = do
   maybeCaStore <- X509.readCertificateStore "letsencrypt-ca.pem"
   let caStore = maybe (error "Failed to load CA certificates") Prelude.id maybeCaStore
   let tlsSettings = TLSSettings $ defaultClientParams (lajiApiHostName cfg, "") caStore
   let managerSettings = mkManagerSettings tlsSettings Nothing
-  manager <- newManager managerSettings
-  let customHttpConfig = defaultHttpConfig { httpConfigAltManager = Just manager }
-  return customHttpConfig
+  newManager managerSettings
 
 getPerson :: Text -> TVar (HM.HashMap Text (CacheElement Person)) -> LajiApiConfig -> HttpConfig-> IO (Maybe Person)
 getPerson personToken personCache lajiApiConfig httpConfig =

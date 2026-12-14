@@ -6,10 +6,21 @@
 
 module Main where
 
-import Network.Wai (responseLBS)
+import Network.Wai (pathInfo, rawPathInfo, requestHeaders, responseLBS)
+import Network.HTTP.Client (Manager)
+import Network.HTTP.ReverseProxy
+  ( ProxyDest (..)
+  , WaiProxyResponse (..)
+  , defaultWaiProxySettings
+  , waiProxyToSettings
+  , wpsModifyResponseHeaders
+  , wpsOnExc
+  , wpsUpgradeToRaw
+  )
 import Network.Wai.Handler.Warp (run)
 import Network.Wai.Middleware.Cors
-import Network.HTTP.Types (status404)
+import Network.HTTP.Types (encodePathSegments, hAuthorization, status404, status502)
+import Network.HTTP.Types.Header (hHost)
 import Control.Monad.IO.Class (liftIO)
 import Database.PostgreSQL.Simple hiding ((:.))
 import Servant
@@ -23,17 +34,21 @@ import Servant.Swagger.UI
 import qualified Database.Models as Models
 import qualified Database.Queries as Queries
 import LajiApi
-import System.Environment (lookupEnv)
+import Environment (lookupEnvWithDotenv)
 import qualified Data.Maybe
 import Data.Functor ((<&>))
 import Data.Text (Text, unpack)
 import Control.Concurrent.STM
-import Network.HTTP.Req (HttpConfig)
+import Network.HTTP.Req (HttpConfig (httpConfigAltManager), defaultHttpConfig)
 import Data.Text.Lazy.Encoding (encodeUtf8)
 import Data.List.Split (splitOn)
 import qualified Data.Text.Lazy as Text.Lazy
 import qualified Database.Models
 import qualified Data.ByteString.Lazy.Char8 as LBS8
+import qualified Data.ByteString.Lazy as LBS
+import Data.ByteString.Builder (toLazyByteString)
+import qualified Data.Text as Text
+import qualified Data.Text.Encoding as Text.Encoding
 import Text.Read (readMaybe)
 import Database.PostgreSQL.Simple.Migration (runMigration, defaultOptions, MigrationCommand(MigrationDirectory, MigrationInitialization))
 import qualified Data.String as DS
@@ -43,8 +58,9 @@ import Errors
 data AppState = AppState
   { appDbConnection :: Pool Connection
   , appPersonCache :: TVar (HM.HashMap Text (CacheElement Person))
-  , appHttpConfig :: HttpConfig
+  , lajiHttpConfig :: HttpConfig
   , appLajiApiConfig :: LajiApiConfig
+  , lajiHttpManager :: Manager
   }
 
 checkUserRights :: Text -> Text -> AppState -> IO Bool
@@ -63,7 +79,7 @@ checkUserRights personToken orgId state =
       )
   in
     do
-      maybePerson <- getPerson personToken (appPersonCache state) (appLajiApiConfig state) (appHttpConfig state)
+      maybePerson <- getPerson personToken (appPersonCache state) (appLajiApiConfig state) (lajiHttpConfig state)
       return $ case maybePerson of
         Just person -> checkOrg person || "MA.admin" `elem` role person
         Nothing -> False
@@ -139,6 +155,45 @@ handlerDmpDelete state personToken dmpId = do
 handlerNotFound :: Application
 handlerNotFound _ respond = respond $ responseLBS status404 [("Content-Type", "text/plain")] "404 - Route Not Found"
 
+handlerLajiApi :: AppState -> Text -> Application
+handlerLajiApi state endpoint = waiProxyToSettings chooseUpstream settings (lajiHttpManager state)
+  where
+    settings = defaultWaiProxySettings
+      { wpsModifyResponseHeaders = \_ _ -> filter (\(header, _) -> header `notElem` upstreamCorsHeaders)
+      , wpsOnExc = onError
+      , wpsUpgradeToRaw = const False
+      }
+    upstreamCorsHeaders =
+      [ "Access-Control-Allow-Origin"
+      , "Access-Control-Allow-Credentials"
+      , "Access-Control-Allow-Headers"
+      , "Access-Control-Allow-Methods"
+      , "Access-Control-Expose-Headers"
+      , "Access-Control-Max-Age"
+      ]
+
+    cfg = appLajiApiConfig state
+    upstream = ProxyDest (Text.Encoding.encodeUtf8 $ Text.pack $ lajiApiHostName cfg) 443
+    accessToken = Text.Encoding.encodeUtf8 $ Text.pack $ lajiApiAccessToken cfg
+
+    chooseUpstream req
+      | any invalidSegment (pathInfo req) = pure (WPRApplication handlerNotFound)
+      | otherwise = pure (WPRModifiedRequestSecure modifiedReq upstream)
+      where
+        modifiedReq = req
+          { rawPathInfo = LBS.toStrict $ toLazyByteString $
+              encodePathSegments (endpoint : pathInfo req)
+          , requestHeaders =
+              (hAuthorization, "Bearer " <> accessToken)
+                : filter (\(header, _) -> header /= hAuthorization && header /= hHost) (requestHeaders req)
+          }
+
+    invalidSegment segment =
+      segment == "." || segment == ".." || Text.any (`elem` ("/\\;" :: String)) segment
+
+    onError _ _ sendResponse =
+      sendResponse $ responseLBS status502 [("Content-Type", "text/plain")] "Laji API unavailable"
+
 type API =
   "dmp" :>
     (     Get '[JSON] [Models.Dmp]
@@ -146,6 +201,11 @@ type API =
     :<|>  Capture "id" Int :> Get '[JSON] Models.Dmp
     :<|>  QueryParam' '[Required] "personToken" Text :> Capture "id" Int :> ReqBody '[JSONErr] Models.Dmp :> Put '[JSON] NoContent
     :<|>  QueryParam' '[Required] "personToken" Text :> Capture "id" Int :> Delete '[JSON] NoContent
+    )
+  :<|> "lajiapi" :>
+    ( "person" :> Raw
+    :<|> "authentication-event" :> Raw
+    :<|> "organizations" :> Raw
     )
   :<|> Raw
 
@@ -162,7 +222,12 @@ apiServer appState =
   :<|>  handlerDmpPut appState
   :<|>  handlerDmpDelete appState
   )
-  :<|>  Tagged handlerNotFound
+  :<|> (
+           Tagged (handlerLajiApi appState "person")
+      :<|> Tagged (handlerLajiApi appState "authentication-event")
+      :<|> Tagged (handlerLajiApi appState "organizations")
+  )
+  :<|> Tagged handlerNotFound
 
 server :: AppState -> Server APIWithSwagger
 server appState = swaggerSchemaUIServer apiSwagger :<|> apiServer appState
@@ -170,7 +235,7 @@ server appState = swaggerSchemaUIServer apiSwagger :<|> apiServer appState
 customCorsPolicy :: [Origin] -> CorsResourcePolicy
 customCorsPolicy origins = simpleCorsResourcePolicy
   { corsOrigins = Just (origins, True)
-  , corsRequestHeaders = ["Content-Type", "Authorization"]
+  , corsRequestHeaders = ["Content-Type", "Authorization", "Person-Token", "API-Version"]
   , corsMethods = ["GET", "POST", "OPTIONS", "PUT", "DELETE"]
   , corsRequireOrigin = False
   , corsIgnoreFailures = False
@@ -186,11 +251,13 @@ formatters :: ErrorFormatters
 formatters = defaultErrorFormatters { bodyParserErrorFormatter = jsonBodyErr }
 
 app :: AppState -> [Origin] -> Application
-app appState origins = cors (const $ Just $ customCorsPolicy origins) $ serveWithContext (Proxy :: Proxy APIWithSwagger) (formatters :. EmptyContext) (server appState)
+app appState origins =
+  cors (const $ Just $ customCorsPolicy origins) $
+    serveWithContext (Proxy :: Proxy APIWithSwagger) (formatters :. EmptyContext) (server appState)
 
 lookupEnvInt :: String -> Int -> IO Int
 lookupEnvInt name def = do
-  maybeStr <- lookupEnv name
+  maybeStr <- lookupEnvWithDotenv name
   case maybeStr of
     Just str -> case readMaybe str of
       Just int -> return int
@@ -201,18 +268,18 @@ lookupEnvInt name def = do
 
 lookupEnvHosts :: String -> [Origin] -> IO [Origin]
 lookupEnvHosts name def = do
-  maybeStr <- lookupEnv name
+  maybeStr <- lookupEnvWithDotenv name
   case maybeStr of
     Just str -> return (map DS.fromString (splitOn "," str))
     Nothing -> return def
 
 lookupDbConnectInfo :: IO ConnectInfo
 lookupDbConnectInfo = do
-  host <- lookupEnv "LAJI_DMP_DATABASE_HOST" <&> Data.Maybe.fromMaybe "localhost"
+  host <- lookupEnvWithDotenv "LAJI_DMP_DATABASE_HOST" <&> Data.Maybe.fromMaybe "localhost"
   port <- lookupEnvInt "LAJI_DMP_DATABASE_PORT" 5432
-  user <- lookupEnv "LAJI_DMP_DATABASE_USER" <&> Data.Maybe.fromMaybe "dev"
-  pwd <- lookupEnv "LAJI_DMP_DATABASE_PWD" <&> Data.Maybe.fromMaybe "1234"
-  db <- lookupEnv "LAJI_DMP_DATABASE_DB" <&> Data.Maybe.fromMaybe "dmp"
+  user <- lookupEnvWithDotenv "LAJI_DMP_DATABASE_USER" <&> Data.Maybe.fromMaybe "dev"
+  pwd <- lookupEnvWithDotenv "LAJI_DMP_DATABASE_PWD" <&> Data.Maybe.fromMaybe "1234"
+  db <- lookupEnvWithDotenv "LAJI_DMP_DATABASE_DB" <&> Data.Maybe.fromMaybe "dmp"
   return defaultConnectInfo { connectHost = host, connectPort = fromIntegral port, connectUser = user, connectPassword = pwd, connectDatabase = db }
 
 mkPool :: ConnectInfo -> IO (Pool Connection)
@@ -237,8 +304,14 @@ main = do
   origins <- lookupEnvHosts "ALLOWED_HOSTS" ["http://localhost:8000", "chrome-extension://dabkfpeebkikmgdianbkchblbdibbfhl"]
   personCache <- newTVarIO HM.empty
   lajiApiConfig <- lookupLajiApiConfig
-  httpConfig <- createHttpConfig lajiApiConfig
-  let appState = AppState { appDbConnection = connPool, appPersonCache = personCache, appHttpConfig = httpConfig, appLajiApiConfig = lajiApiConfig }
+  lajiHttpManager <- createHttpManager lajiApiConfig
+  let lajiHttpConfig = defaultHttpConfig { httpConfigAltManager = Just lajiHttpManager }
+  let appState = AppState
+        { appDbConnection = connPool
+        , appPersonCache = personCache
+        , lajiHttpConfig = lajiHttpConfig
+        , appLajiApiConfig = lajiApiConfig
+        , lajiHttpManager = lajiHttpManager
+        }
   print ("Hosting on port " ++ show hostPort :: String)
   run hostPort (app appState origins)
-

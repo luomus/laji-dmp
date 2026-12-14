@@ -1,3 +1,4 @@
 /laji-dmp-backend/dist-newstyle/
 *.db
 .env
+.zed
